@@ -69,8 +69,10 @@ def ingest(content: bytes, name: str, user: str) -> dict:
         raise Refused("Use PDF, XLSX, PNG or JPG. Save .xls and Word files as PDF or XLSX first.")
     if len(content) > MAX_SIZE:
         raise Refused("File is larger than 20 MB")
-    if not content.startswith(TYPES[ext][0]):
-        raise Refused(f"This is not a real {ext} file")
+    # The PDF format allows a few stray bytes before its header.
+    if not (b"%PDF" in content[:1024] if ext == ".pdf" else content.startswith(TYPES[ext][0])):
+        raise Refused(f"The content of this file is not {ext[1:].upper()}, although its name ends in {ext}. "
+                      "Open it, then print or save it as PDF again.")
     digest = hashlib.sha256(content).hexdigest()
     with lock:
         with db.connect() as con:

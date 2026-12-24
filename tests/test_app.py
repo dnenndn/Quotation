@@ -144,6 +144,11 @@ def test_doubtful_document_waits_and_needs_confirmation(client):
     assert any("already saved" in e for e in client.post("/api/check", json=draft).json()["errors"])
 
 
+def test_pdf_with_bytes_before_header_is_accepted(client):
+    result = upload(client, b"\xef\xbb\xbf\r\n" + make_pdf("2030/0042"))
+    assert result.status_code == 200 and result.json()["status"] == "saved", result.json()
+
+
 def test_watched_folder(client):
     root = ingest.inbox()
     (root / "good.pdf").write_bytes(make_pdf("2030/0007"))
