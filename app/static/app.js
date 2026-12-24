@@ -146,7 +146,7 @@ async function importView() {
 function review({ document_id, ext, pages, draft, notes }) {
   const heads = [["supplier", "Supplier"], ["supplier_tax_id", "Supplier tax number"], ["number", "Quotation number"],
     ["date", "Date", { type: "date" }], ["currency", "Currency"], ["validity_days", "Validity (days)"],
-    ["total_ht", "Total HT"], ["total_vat", "Total VAT"], ["total_ttc", "Total TTC"],
+    ["total_ht", "Total HT"], ["total_vat", "Total VAT"], ["stamp_duty", "Stamp duty"], ["total_ttc", "Total TTC"],
     ["transport_terms", "Transport"], ["payment_terms", "Payment terms"]];
   const inputs = Object.fromEntries(heads.map(([key, label, props]) => [key, field(label, draft[key], props)]));
   const lines = [];
@@ -234,7 +234,7 @@ async function quotationView(id) {
       i.reference, h("div", { class: "pre" }, i.description), `${Number(i.quantity)} ${i.unit}`,
       num(money(i.unit_price, q.currency)), num(money(i.line_total, q.currency)), i.availability,
       h("button", { onclick: () => purchaseForm(i) }, "Record purchase")))),
-    h("p", {}, `HT ${money(q.total_ht, q.currency)} · VAT ${money(q.total_vat, q.currency)} · TTC ${money(q.total_ttc, q.currency)}`),
+    h("p", {}, `HT ${money(q.total_ht, q.currency)} · VAT ${money(q.total_vat, q.currency)}${q.stamp_duty ? ` · Stamp ${money(q.stamp_duty, q.currency)}` : ""} · TTC ${money(q.total_ttc, q.currency)}`),
     h("p", { class: "muted" }, `Transport: ${q.transport_terms || "not stated"} · Payment: ${q.payment_terms || "not stated"}`),
     h("div", { class: "row" },
       q.document_id && h("a", { href: `/api/documents/${q.document_id}`, target: "_blank" }, "Open original"),

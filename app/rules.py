@@ -39,7 +39,8 @@ def check(con, draft: dict) -> tuple[dict, list[str], list[str]]:
     if validity and not (validity.isdigit() and int(validity) <= 3650):
         errors.append("Validity must be a number of days")
     head["validity_days"] = int(validity) if validity.isdigit() and int(validity) <= 3650 else None
-    for key, label in (("total_ht", "Total HT"), ("total_vat", "Total VAT"), ("total_ttc", "Total TTC")):
+    for key, label in (("total_ht", "Total HT"), ("total_vat", "Total VAT"), ("total_ttc", "Total TTC"),
+                       ("stamp_duty", "Stamp duty")):
         head[key] = _value(draft, key, label, errors)
 
     items = []
@@ -62,7 +63,8 @@ def check(con, draft: dict) -> tuple[dict, list[str], list[str]]:
             errors.append(f"{where}: net unit price is required")
         elif item["quantity"]:
             expected = money.q3(item["quantity"] * item["unit_price"])
-            tolerance = money.STEP * max(1, int(item["quantity"]))
+            # Documents print rounded unit prices and line amounts.
+            tolerance = Decimal("0.005") + item["quantity"] * money.STEP / 2
             if item["line_total"] is None:
                 item["line_total"] = expected
             elif abs(expected - item["line_total"]) > tolerance:
@@ -84,8 +86,9 @@ def check(con, draft: dict) -> tuple[dict, list[str], list[str]]:
             expected = money.q3(sum((i["line_total"] * i["vat_rate"] / 100 for i in items), Decimal(0)))
             if abs(expected - vat) > Decimal("0.005"):
                 warnings.append(f"VAT on the lines is {expected}, total VAT says {vat}")
-        if None not in (ht, vat, ttc) and abs(ht + vat - ttc) > Decimal("0.005"):
-            warnings.append(f"HT + VAT is {money.q3(ht + vat)}, total TTC says {ttc} (stamp duty or transport?)")
+        stamp = head["stamp_duty"] or Decimal(0)
+        if None not in (ht, vat, ttc) and abs(ht + vat + stamp - ttc) > Decimal("0.005"):
+            warnings.append(f"HT + VAT + stamp is {money.q3(ht + vat + stamp)}, total TTC says {ttc} (transport?)")
         same = con.execute("""SELECT 1 FROM quotations q JOIN suppliers s ON s.id=q.supplier_id
                               WHERE s.name=? AND q.number=?""", (head["supplier"], head["number"])).fetchone()
         if same:

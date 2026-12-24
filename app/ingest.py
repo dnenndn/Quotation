@@ -32,17 +32,18 @@ def insert(con, head: dict, document_id: int, user: str) -> int:
         (head["supplier"], head["supplier_tax_id"] or None)).lastrowid
     quote_id = con.execute(
         """INSERT INTO quotations(supplier_id,number,date,currency,validity_days,total_ht,total_vat,total_ttc,
-           transport_terms,payment_terms,document_id,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           transport_terms,payment_terms,document_id,created_by,created_at,stamp_duty)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (supplier_id, head["number"], head["date"], head["currency"], head["validity_days"],
          money.text(head["total_ht"]), money.text(head["total_vat"]), money.text(head["total_ttc"]),
          head["transport_terms"], head["payment_terms"], document_id, user,
-         datetime.now().isoformat(timespec="seconds"))).lastrowid
+         datetime.now().isoformat(timespec="seconds"), money.text(head["stamp_duty"]))).lastrowid
     for line_no, item in enumerate(head["items"], 1):
         key = rules.ref_key(item["reference"])
         product = con.execute("SELECT id FROM products WHERE ref_key=?", (key,)).fetchone() if key else None
         product_id = product["id"] if product else con.execute(
             "INSERT INTO products(ref_key,reference,name,brand) VALUES(?,?,?,?)",
-            (key, item["reference"] or None, " ".join(item["description"].split()), item["brand"] or None)
+            (key, item["reference"] or None, " ".join(item["description"].split())[:120], item["brand"] or None)
         ).lastrowid
         con.execute(
             """INSERT INTO items(quotation_id,product_id,line_no,reference,description,brand,quantity,unit,
@@ -97,6 +98,7 @@ def ingest(content: bytes, name: str, user: str) -> dict:
         (db.data_dir() / "documents" / f"{digest}{ext}").write_bytes(content)
 
         confidence = min((item.pop("confidence", 1.0) for item in draft["items"]), default=1.0)
+        marked_up = draft.pop("marked_up", False)
         with db.connect() as con:
             con.execute("BEGIN IMMEDIATE")
             # Reuse the known supplier name when the tax number matches.
@@ -107,6 +109,8 @@ def ingest(content: bytes, name: str, user: str) -> dict:
                     draft["supplier"] = supplier["name"]
             head, errors, warnings = rules.check(con, draft)
             doubts = errors + warnings
+            if marked_up:
+                doubts.append("Marked-up document")
             if not doubts and (head["total_ht"] is None or head["total_ttc"] is None):
                 doubts.append("Totals were not found")
             if not doubts and confidence < MIN_CONFIDENCE:

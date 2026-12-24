@@ -19,6 +19,9 @@ Keeps supplier quotations, compares prices and records what was really bought. R
 | File | Result |
 |---|---|
 | PDF with the columns Désignation / Qté / P.U. HT / % REM / Montant HT / TVA | Header and lines filled in |
+| PDF with CODE / DESIGNATION / QTE / P.U.V HT / REMISE, including stamp duty | Header and lines filled in |
+| Italian/French offer with CODICE / DESCRIZIONE / IMPORTO | Header and lines filled in, in EUR |
+| Marked-up PDF (red corrections, crossed-out values) | Printed figures read; always waits for review |
 | Other text PDF | Some header fields; add lines by hand |
 | XLSX with description, quantity and unit price headings (first sheet) | Lines filled in; type the header |
 | Scanned PDF or photo | Read offline by OCR (first 8 pages), then the same rules as above |

@@ -64,6 +64,8 @@ def init() -> None:
                            ("ocr", "INTEGER NOT NULL DEFAULT 0"), ("auto", "INTEGER NOT NULL DEFAULT 0")):
             if name not in present:
                 con.execute(f"ALTER TABLE documents ADD COLUMN {name} {kind}")
+        if "stamp_duty" not in {row["name"] for row in con.execute("PRAGMA table_info(quotations)")}:
+            con.execute("ALTER TABLE quotations ADD COLUMN stamp_duty TEXT")
 
 
 def backup(keep: int = 14) -> None:

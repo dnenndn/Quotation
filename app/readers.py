@@ -12,7 +12,7 @@ from . import money, ocr
 
 def empty_draft() -> dict:
     return {"supplier": "", "supplier_tax_id": "", "number": "", "date": "", "currency": "TND",
-            "validity_days": "", "total_ht": "", "total_vat": "", "total_ttc": "",
+            "validity_days": "", "total_ht": "", "total_vat": "", "stamp_duty": "", "total_ttc": "",
             "transport_terms": "", "payment_terms": "", "items": []}
 
 
@@ -125,6 +125,11 @@ def _column_table(words, height):
 
 def _parse(pages) -> tuple[dict, list[str]]:
     """pages: list of (words, width, height, text)."""
+    from . import layouts
+    if layouts.has_header(pages, *layouts.PUV_HEADER):
+        return layouts.puv_table(pages)
+    if layouts.has_header(pages, *layouts.CODICE_HEADER):
+        return layouts.codice_table(pages)
     draft = empty_draft()
     text = "\n".join(page[3] for page in pages)
     for words, width, height, _ in pages:
@@ -159,6 +164,22 @@ def _parse(pages) -> tuple[dict, list[str]]:
     return draft, notes
 
 
+def _is_red(colour: int) -> bool:
+    return (colour >> 16) > 170 and (colour >> 8 & 255) < 90 and (colour & 255) < 90
+
+
+def _printed_words(page):
+    """Return (words without red corrections, whether the page carries hand markup)."""
+    red = [pymupdf.Rect(span["bbox"]) for block in page.get_text("dict")["blocks"]
+           for line in block.get("lines", []) for span in line["spans"]
+           if _is_red(span["color"]) and any(c.isdigit() for c in span["text"])]
+    words = page.get_text("words")
+    kept = [w for w in words
+            if not any(pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) in r for r in red)]
+    crossed = any(a.type[1] in ("Line", "StrikeOut", "Ink", "FreeText", "Redact") for a in page.annots())
+    return kept, crossed or len(kept) < len(words)
+
+
 def _ocr_page(image: bytes, scale: float, width: float, height: float):
     words = ocr.read_image(image, scale)
     return words, width, height, "\n".join(_join(line) for line in _lines(words))
@@ -169,11 +190,13 @@ def read_pdf(content: bytes) -> tuple[dict, list[str], bool]:
     with pymupdf.open(stream=content, filetype="pdf") as doc:
         if doc.page_count > 100:
             return empty_draft(), ["This PDF has more than 100 pages. Enter the values by hand."], False
-        pages, scanned = [], False
+        pages, scanned, marked = [], False, False
         for number, page in enumerate(doc):
             text = page.get_text()
             if len(text.strip()) >= 30:
-                pages.append((page.get_text("words"), page.rect.width, page.rect.height, text))
+                words, markup = _printed_words(page)
+                marked = marked or markup
+                pages.append((words, page.rect.width, page.rect.height, text))
             elif number < 8 and ocr.available():
                 scanned = True
                 dpi = min(250, int(3000 * 72 / max(page.rect.width, page.rect.height)))
@@ -182,6 +205,10 @@ def read_pdf(content: bytes) -> tuple[dict, list[str], bool]:
     if not pages:
         return empty_draft(), ["This is a scan and the OCR component is not installed."], False
     draft, notes = _parse(pages)
+    if marked:
+        draft["marked_up"] = True
+        notes.append("This file has corrections or crossed-out values. The supplier's printed figures were read; "
+                     "check whether you agreed different ones")
     return draft, notes, scanned
 
 
