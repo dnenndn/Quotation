@@ -3,7 +3,7 @@
 Keeps supplier quotations, compares prices and records what was really bought. Runs on one PC; others use it over the local network.
 
 ## Start on Windows
-1. Install Python 3.11 or newer.
+1. Install Python 3.11 or newer from python.org, ticking **Add python.exe to PATH**.
 2. Run `run_windows.bat` (the first run needs internet to install the libraries).
 3. **On that PC**, open <http://localhost:8088> and create the first user.
 4. Other PCs open `http://SERVER-IP:8088`. Allow TCP 8088 in Windows Firewall for the private network only.
