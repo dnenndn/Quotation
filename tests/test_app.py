@@ -217,3 +217,28 @@ def test_access_control(client):
     for _ in range(5):
         stranger.post("/api/login", json={"name": "tester", "password": "wrong"})
     assert stranger.post("/api/login", json={"name": "tester", "password": "password123"}).status_code == 429
+
+
+def test_watched_user_folder_reads_new_files_and_leaves_them(client, tmp_path):
+    (tmp_path / "2030").mkdir()
+    good = tmp_path / "2030" / "good.pdf"
+    good.write_bytes(make_pdf("2030/0100"))
+    (tmp_path / "bad.pdf").write_bytes(b"junk")
+    (tmp_path / "notes.txt").write_text("ignored")
+    assert client.put("/api/watch", json={"folder": f'"{tmp_path}"'}).status_code == 200
+    ingest.scan_watched(settle_seconds=0)
+    ingest.scan_watched(settle_seconds=0)  # nothing new: nothing repeats
+    assert good.exists() and len(client.get("/api/quotations").json()) == 1
+    status = client.get("/api/watch").json()
+    assert status["processed"] == 2 and len(status["failed"]) == 1
+    (tmp_path / "later.pdf").write_bytes(make_pdf("2030/0101"))
+    ingest.scan_watched(settle_seconds=0)
+    assert len(client.get("/api/quotations").json()) == 2
+
+
+def test_watched_folder_setting_is_restricted(client, tmp_path):
+    assert client.put("/api/watch", json={"folder": str(tmp_path / "missing")}).status_code == 400
+    assert client.put("/api/watch", json={"folder": str(db.data_dir())}).status_code == 400
+    other = TestClient(app, client=("192.168.1.9", 5), headers=HEADERS)
+    other.post("/api/login", json={"name": "tester", "password": "password123"})
+    assert other.put("/api/watch", json={"folder": str(tmp_path)}).status_code == 403

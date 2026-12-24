@@ -161,9 +161,62 @@ def scan_inbox(settle_seconds: float = 5) -> None:
             log.exception("Could not process %s", path.name)
 
 
+# ---------- the user's own folder: read only, files are never moved or changed ----------
+def watched_folder() -> str:
+    with db.connect() as con:
+        row = con.execute("SELECT value FROM settings WHERE key='watch_folder'").fetchone()
+    return row["value"] if row else ""
+
+
+def set_watched_folder(value: str) -> str:
+    value = value.strip().strip('"')  # Windows "Copy as path" adds quotes
+    if value:
+        folder = Path(value)
+        if not folder.is_absolute() or not folder.is_dir():
+            raise Refused("That folder does not exist on the server PC. Paste its full path.")
+        folder, own = folder.resolve(), db.data_dir().resolve()
+        if folder == own or own in folder.parents or folder in own.parents:
+            raise Refused("Choose a folder that does not contain, and is not inside, the app's data folder")
+        value = str(folder)
+    with db.connect() as con:
+        con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('watch_folder',?)", (value,))
+    return value
+
+
+def scan_watched(settle_seconds: float = 5) -> None:
+    folder = watched_folder()
+    if not folder or not Path(folder).is_dir():
+        return
+    with db.connect() as con:
+        seen = {r["path"]: (r["size"], r["mtime"]) for r in con.execute("SELECT * FROM watched_files")}
+    for path in sorted(Path(folder).rglob("*")):
+        if path.suffix.lower() not in TYPES or path.name.startswith((".", "~")):
+            continue
+        try:
+            info = path.stat()
+            if not path.is_file() or seen.get(str(path)) == (info.st_size, info.st_mtime):
+                continue
+            if time.time() - info.st_mtime < settle_seconds:
+                continue  # still being copied
+            with path.open("rb") as handle:
+                content = handle.read(MAX_SIZE + 1)
+            error = None
+            try:
+                ingest(content, path.name, "watched folder")
+            except Refused as refused:
+                error = str(refused)
+            with db.connect() as con:
+                con.execute("INSERT OR REPLACE INTO watched_files(path,size,mtime,seen_at,error) VALUES(?,?,?,?,?)",
+                            (str(path), info.st_size, info.st_mtime,
+                             datetime.now().isoformat(timespec="seconds"), error))
+        except Exception:  # locked or unreadable: try again on the next pass
+            log.exception("Could not process %s", path)
+
+
 def watch(stop: threading.Event, every: float = 5) -> None:
     while not stop.wait(every):
         try:
             scan_inbox()
+            scan_watched()
         except Exception:
-            log.exception("Inbox scan failed")
+            log.exception("Folder scan failed")

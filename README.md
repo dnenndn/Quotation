@@ -12,6 +12,8 @@ Keeps supplier quotations, compares prices and records what was really bought. R
 1. **Import** one or many files, or copy them into `data/inbox` on the server PC while the app runs.
    A document saves itself when every check passes; otherwise it waits under **Import → Waiting for review**.
    Inbox files are moved to `done`, `review` or `failed`.
+   **Watched folder** (on the Import screen, set from the server PC): the app reads new PDF, XLSX and image
+   files from your own folder and its subfolders, without moving or changing them. The app must be running.
 2. **Compare prices.** The same reference is grouped automatically. Different references are grouped only when you mark them equivalent, after checking technical compatibility.
 3. **Quotations → Record purchase** for what you actually ordered and paid.
 

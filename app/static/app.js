@@ -136,8 +136,29 @@ async function importView() {
     } finally { button.disabled = false; }
   });
 
+  const watched = h("div");
+  async function watchPanel() {
+    const w = await api("/api/watch");
+    const path = field("Full path of your quotations folder", w.folder, { placeholder: "C:\\Users\\...\\Quotations" });
+    path.input.disabled = !w.can_change;
+    const state = !w.folder ? "No folder chosen yet." : !w.found ? "Folder not found: check that the drive is connected."
+      : `Watching. ${w.processed} file(s) processed. New files are picked up within a few seconds.`;
+    watched.replaceChildren(
+      h("form", { onsubmit: run(async () => {
+        await api("/api/watch", { method: "PUT", json: { folder: path.input.value } });
+        await watchPanel();
+      }) }, path.node, h("div", { class: "row" },
+        w.can_change ? h("button", { class: "primary" }, "Watch this folder")
+          : h("span", { class: "muted" }, "Change this on the server PC."))),
+      h("p", { class: w.folder && !w.found ? "bad" : "muted" }, state),
+      ...w.failed.map(f => h("p", { class: "bad" }, `${f.file}: ${f.error}`)));
+  }
+
+  await watchPanel();
   await refresh();
-  return [panel("Import quotations",
+  return [panel("Watched folder",
+    h("p", { class: "muted" }, "Your files stay where they are. Subfolders are included."), watched),
+  panel("Import quotations",
     h("p", { class: "muted" }, "Select one or many files. A quotation saves itself when all checks pass."),
     h("form", { class: "row", onsubmit: send }, file, button), progress),
   panel("Waiting for review", waiting, h("div", { class: "row" }, h("button", { onclick: run(refresh) }, "Refresh")))];

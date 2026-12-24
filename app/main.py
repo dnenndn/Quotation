@@ -124,6 +124,30 @@ def upload(file: UploadFile = File(...), user: str = User):
         raise HTTPException(400, str(error))
 
 
+@app.get("/api/watch")
+def watch_status(request: Request, user: str = User):
+    folder = ingest.watched_folder()
+    with db.connect() as con:
+        rows = con.execute("SELECT path, error FROM watched_files").fetchall()
+    inside = [r for r in rows if folder and Path(folder) in Path(r["path"]).parents]
+    return {"folder": folder, "found": bool(folder) and Path(folder).is_dir(), "can_change": is_local(request),
+            "processed": len(inside),
+            "failed": [{"file": r["path"], "error": r["error"]} for r in inside if r["error"]]}
+
+
+@app.put("/api/watch")
+def set_watch(request: Request, body: dict = Body(...), user: str = User):
+    if not is_local(request):
+        raise HTTPException(403, "Change the watched folder on the server PC, at http://localhost:8088")
+    try:
+        folder = ingest.set_watched_folder(str(body.get("folder", "")))
+    except ingest.Refused as error:
+        raise HTTPException(400, str(error))
+    with db.connect() as con:
+        db.audit(con, user, "watched folder", folder or "(none)")
+    return {"folder": folder}
+
+
 @app.get("/api/documents")
 def waiting(user: str = User):
     with db.connect() as con:
