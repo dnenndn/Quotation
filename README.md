@@ -24,11 +24,19 @@ Keeps supplier quotations, compares prices and records what was really bought. R
 | PDF with CODE / DESIGNATION / QTE / P.U.V HT / REMISE, including stamp duty | Header and lines filled in |
 | Italian/French offer with CODICE / DESCRIZIONE / IMPORTO | Header and lines filled in, in EUR |
 | Marked-up PDF (red corrections, crossed-out values) | Printed figures read; always waits for review |
-| Other text PDF | Some header fields; add lines by hand |
+| Any other layout | Read by the local AI if set up, always for review; otherwise add lines by hand |
 | XLSX with description, quantity and unit price headings (first sheet) | Lines filled in; type the header |
 | Scanned PDF or photo | Read offline by OCR (first 8 pages), then the same rules as above |
 
 `.xls` and Word files are not accepted: save them as PDF or XLSX.
+
+## Local AI (optional, offline)
+1. Install [Ollama](https://ollama.com/download).
+2. Run `ollama pull qwen3:4b` once (needs internet; about 2.5 GB).
+
+Unknown layouts are then read in the background, one at a time, through `127.0.0.1` only. Values not found in
+the document are removed, and nothing read by AI is saved until you confirm it. For another local model, set the
+`IBB_AI_MODEL` environment variable. Accuracy and speed depend on the model and the PC.
 
 ## Comparison rules
 - Prices are compared only in the same currency and unit. There is no currency conversion.

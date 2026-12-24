@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pymupdf
 
-from . import db, money, readers, rules
+from . import ai, db, money, readers, rules
 
 MAX_SIZE = 20 * 1024 * 1024
 MIN_CONFIDENCE = 0.9
@@ -116,17 +116,68 @@ def ingest(content: bytes, name: str, user: str) -> dict:
             if not doubts and confidence < MIN_CONFIDENCE:
                 doubts.append("Some characters in the scan are unclear: check the references")
             message = "; ".join(notes + doubts) or "Saved automatically"
+            # No lines found: an unknown layout. Queue it for the local model.
+            queued = "pending" if not draft["items"] else None
+            if queued:
+                message = "Unknown layout: waiting for local AI reading"
             document_id = con.execute(
                 """INSERT INTO documents(sha256,original_name,ext,uploaded_at,uploaded_by,status,message,
-                   draft,ocr,auto) VALUES(?,?,?,?,?,'review',?,?,?,?)""",
+                   draft,ocr,auto,ai) VALUES(?,?,?,?,?,'review',?,?,?,?,?)""",
                 (digest, name, ext, datetime.now().isoformat(timespec="seconds"), user, message,
-                 json.dumps({"draft": draft, "notes": notes, "pages": pages}), int(used_ocr), int(not doubts))
+                 json.dumps({"draft": draft, "notes": notes, "pages": pages}), int(used_ocr), int(not doubts), queued)
             ).lastrowid
             result = {"status": "review", "document_id": document_id, "message": message}
             if not doubts:
                 result.update(status="saved", quotation_id=insert(con, head, document_id, user))
                 db.audit(con, user, "save quotation automatically", f"{head['supplier']} {head['number']}")
         return result
+
+
+# ---------- local AI, for layouts the rules do not know ----------
+def read_next_with_ai() -> bool:
+    """Read one queued document. Returns False when there is nothing to do or Ollama is not ready."""
+    with db.connect() as con:
+        row = con.execute("""SELECT d.* FROM documents d LEFT JOIN quotations q ON q.document_id=d.id
+                             WHERE d.ai='pending' AND q.id IS NULL ORDER BY d.id LIMIT 1""").fetchone()
+    if not row:
+        return False
+    state = ai.status()
+    if not (state["running"] and state["installed"]):
+        return False
+    update = None
+    try:
+        content = (db.data_dir() / "documents" / f"{row['sha256']}{row['ext']}").read_bytes()
+        with lock:  # OCR is shared with imports; the slow model call below is not locked
+            pages = readers.page_texts(content, row["ext"])
+        if not "".join(pages).strip():
+            raise ValueError("No text could be read from this document")
+        draft, notes = ai.extract(pages)
+        update = ("done", notes, draft, pages_in(content, row["ext"]))
+    except ai.Unavailable:
+        return False  # stays queued
+    except Exception as error:
+        log.exception("AI reading failed for %s", row["original_name"])
+        message = f"AI could not read it ({error}). Use Review to type the values."
+    with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        if update:
+            status, notes, draft, pages = update
+            _, errors, warnings = rules.check(con, draft)
+            con.execute("UPDATE documents SET ai=?, message=?, draft=?, auto=0 WHERE id=?",
+                        (status, "; ".join(notes + errors + warnings),
+                         json.dumps({"draft": draft, "notes": notes, "pages": pages}), row["id"]))
+        else:
+            con.execute("UPDATE documents SET ai='failed', message=? WHERE id=?", (message, row["id"]))
+    return True
+
+
+def ai_worker(stop: threading.Event, every: float = 10) -> None:
+    while not stop.wait(every):
+        try:
+            while not stop.is_set() and read_next_with_ai():
+                pass
+        except Exception:
+            log.exception("AI worker failed")
 
 
 # ---------- watched folder ----------

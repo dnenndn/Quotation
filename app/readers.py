@@ -224,6 +224,46 @@ def read_image(content: bytes) -> tuple[dict, list[str], bool]:
     return draft, notes, True
 
 
+def _spaced(words) -> str:
+    """Lines of text with | between columns, which helps a model keep values apart."""
+    rows = []
+    for line in _lines(words):
+        row, right = "", None
+        for word in line:
+            row += word[4] if right is None else (" | " if word[0] - right > 10 else " ") + word[4]
+            right = word[2]
+        rows.append(row)
+    return "\n".join(rows)
+
+
+def page_texts(content: bytes, ext: str) -> list[str]:
+    """The document's text, page by page, for AI reading."""
+    if ext == ".xlsx":
+        book = openpyxl.load_workbook(io.BytesIO(content), data_only=True, read_only=True)
+        rows = [" | ".join(str(v) for v in row if v is not None)
+                for row in book.active.iter_rows(max_row=500, max_col=40, values_only=True)]
+        book.close()
+        return ["\n".join(r for r in rows if r)]
+    if ext != ".pdf":
+        if not ocr.available():
+            return []
+        picture = pymupdf.Pixmap(content)
+        if picture.width * picture.height > 40_000_000:
+            return []
+        return [_spaced(ocr.read_image(content, 612 / picture.width))]
+    pages = []
+    with pymupdf.open(stream=content, filetype="pdf") as doc:
+        for number, page in enumerate(doc):
+            if number >= 12:
+                break
+            if len(page.get_text().strip()) >= 30:
+                pages.append(_spaced(_printed_words(page)[0]))
+            elif number < 8 and ocr.available():
+                dpi = min(250, int(3000 * 72 / max(page.rect.width, page.rect.height)))
+                pages.append(_spaced(ocr.read_image(page.get_pixmap(dpi=dpi).tobytes("png"), 72 / dpi)))
+    return pages
+
+
 HEADINGS = {
     "reference": ("reference", "référence", "ref", "réf", "code article", "part number"),
     "description": ("description", "désignation", "designation", "article", "libellé"),

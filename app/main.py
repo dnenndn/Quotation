@@ -10,7 +10,7 @@ from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, Respon
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import auth, db, ingest, money, rules
+from . import ai, auth, db, ingest, money, rules
 
 STATIC = Path(__file__).parent / "static"
 
@@ -24,6 +24,7 @@ async def lifespan(_: FastAPI):
     if os.environ.get("IBB_WATCH") != "0":
         ingest.inbox()
         threading.Thread(target=ingest.watch, args=(stop,), daemon=True).start()
+        threading.Thread(target=ingest.ai_worker, args=(stop,), daemon=True).start()
     yield
     stop.set()
 
@@ -151,9 +152,25 @@ def set_watch(request: Request, body: dict = Body(...), user: str = User):
 @app.get("/api/documents")
 def waiting(user: str = User):
     with db.connect() as con:
-        rows = con.execute("""SELECT d.id document_id, d.original_name, d.uploaded_at, d.message FROM documents d
+        rows = con.execute("""SELECT d.id document_id, d.original_name, d.uploaded_at, d.message, d.ai FROM documents d
             LEFT JOIN quotations q ON q.document_id=d.id WHERE q.id IS NULL ORDER BY d.id DESC""").fetchall()
     return {"inbox": str(ingest.inbox()), "waiting": [dict(r) for r in rows]}
+
+
+@app.get("/api/ai")
+def ai_status(user: str = User):
+    return ai.status()
+
+
+@app.post("/api/documents/{document_id}/ai")
+def queue_ai(document_id: int, user: str = User):
+    with db.connect() as con:
+        changed = con.execute("""UPDATE documents SET ai='pending', message='Waiting for local AI reading'
+            WHERE id=? AND id NOT IN (SELECT document_id FROM quotations WHERE document_id IS NOT NULL)""",
+                              (document_id,)).rowcount
+    if not changed:
+        raise HTTPException(404, "No unsaved document with that number")
+    return {"ok": True}
 
 
 @app.get("/api/documents/{document_id}/review")

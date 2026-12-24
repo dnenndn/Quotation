@@ -64,7 +64,8 @@ def init() -> None:
         # Columns added after version 0.2.
         present = {row["name"] for row in con.execute("PRAGMA table_info(documents)")}
         for name, kind in (("status", "TEXT NOT NULL DEFAULT 'review'"), ("message", "TEXT"), ("draft", "TEXT"),
-                           ("ocr", "INTEGER NOT NULL DEFAULT 0"), ("auto", "INTEGER NOT NULL DEFAULT 0")):
+                           ("ocr", "INTEGER NOT NULL DEFAULT 0"), ("auto", "INTEGER NOT NULL DEFAULT 0"),
+                           ("ai", "TEXT")):
             if name not in present:
                 con.execute(f"ALTER TABLE documents ADD COLUMN {name} {kind}")
         if "stamp_duty" not in {row["name"] for row in con.execute("PRAGMA table_info(quotations)")}:

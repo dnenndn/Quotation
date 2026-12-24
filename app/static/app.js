@@ -99,11 +99,22 @@ async function importView() {
   const waiting = h("div");
 
   async function refresh() {
-    const data = await api("/api/documents");
+    const [data, model] = await Promise.all([api("/api/documents"), api("/api/ai")]);
+    const ready = model.running && model.installed;
+    // While the model works, update the list by itself for as long as this screen is open.
+    if (data.waiting.some(d => d.ai === "pending"))
+      setTimeout(() => { if (waiting.isConnected) run(refresh)(); }, 15000);
     waiting.replaceChildren(
+      h("p", { class: ready ? "good" : "warn" }, ready ? `Local AI ready (${model.model}). It can take several minutes per document.`
+        : model.running ? `Ollama is running, but the model is missing. Run: ollama pull ${model.model}`
+        : "Local AI is off: start Ollama to read unknown layouts."),
       h("p", { class: "muted" }, `Automatic folder on the server PC: ${data.inbox}`),
       table(["File", "Why it needs you", ""], data.waiting.map(d => row(d.original_name, d.message,
         h("div", { class: "row" }, h("button", { onclick: run(() => openReview(d.document_id)) }, "Review"),
+          d.ai !== "pending" && h("button", { onclick: run(async () => {
+            await api(`/api/documents/${d.document_id}/ai`, { method: "POST" });
+            await refresh();
+          }) }, "Read with AI"),
           h("button", { onclick: run(async () => {
             if (!confirm(`Discard ${d.original_name}?`)) return;
             await api(`/api/documents/${d.document_id}`, { method: "DELETE" });
