@@ -72,7 +72,8 @@ async function dashboard() {
   const d = await api("/api/dashboard");
   const card = (label, value) => h("section", { class: "panel" }, h("div", { class: "muted" }, label), h("div", { class: "metric" }, value));
   return [
-    h("div", { class: "cards" }, card("Quotations", d.quotations), card("Suppliers", d.suppliers),
+    h("div", { class: "cards" }, card("Quotations", d.quotations),
+      card("Waiting for review", h("a", { href: "#import" }, d.to_review)), card("Suppliers", d.suppliers),
       card("Expiring within 7 days", d.expiring.length), card("Expired", d.expired)),
     panel("Possible savings (per unit)",
       table(["Cheapest", "Price", "Compared with", "Price", "Difference", ""], d.savings.map(s => row(
@@ -88,15 +89,58 @@ async function dashboard() {
       "Open a quotation and record what you really ordered."))];
 }
 
+async function openReview(id) {
+  review(await api(`/api/documents/${id}/review`));
+}
+
 async function importView() {
-  const file = h("input", { type: "file", required: true, accept: ".pdf,.xlsx,.png,.jpg,.jpeg" });
-  return [panel("Import a quotation",
-    h("p", { class: "muted" }, "PDF, Excel (.xlsx) or image, up to 20 MB. Nothing is saved until you confirm."),
-    h("form", { class: "row", onsubmit: run(async () => {
-      const form = new FormData();
-      form.append("file", file.files[0]);
-      review(await api("/api/documents", { method: "POST", form }));
-    }) }, file, h("button", { class: "primary" }, "Read document")))];
+  const file = h("input", { type: "file", required: true, multiple: true, accept: ".pdf,.xlsx,.png,.jpg,.jpeg" });
+  const progress = h("div", { "aria-live": "polite" });
+  const waiting = h("div");
+
+  async function refresh() {
+    const data = await api("/api/documents");
+    waiting.replaceChildren(
+      h("p", { class: "muted" }, `Automatic folder on the server PC: ${data.inbox}`),
+      table(["File", "Why it needs you", ""], data.waiting.map(d => row(d.original_name, d.message,
+        h("div", { class: "row" }, h("button", { onclick: run(() => openReview(d.document_id)) }, "Review"),
+          h("button", { onclick: run(async () => {
+            if (!confirm(`Discard ${d.original_name}?`)) return;
+            await api(`/api/documents/${d.document_id}`, { method: "DELETE" });
+            await refresh();
+          }) }, "Discard")))), "Nothing is waiting."));
+  }
+
+  const button = h("button", { class: "primary" }, "Import");
+  const send = run(async () => {
+    button.disabled = true;
+    try {
+      for (const one of [...file.files]) {
+        const line = h("p", {}, `${one.name}: reading… (scans take longer)`);
+        progress.append(line);
+        const form = new FormData();
+        form.append("file", one);
+        try {
+          const result = await api("/api/documents", { method: "POST", form });
+          line.className = result.status === "review" ? "warn" : "good";
+          line.replaceChildren(`${one.name}: ${result.message}. `, result.quotation_id
+            ? h("a", { href: `#quotation/${result.quotation_id}` }, "Open")
+            : h("button", { onclick: run(() => openReview(result.document_id)) }, "Review"));
+        } catch (error) {
+          line.className = "bad";
+          line.textContent = `${one.name}: ${error.message}`;
+        }
+      }
+      file.value = "";
+      await refresh();
+    } finally { button.disabled = false; }
+  });
+
+  await refresh();
+  return [panel("Import quotations",
+    h("p", { class: "muted" }, "Select one or many files. A quotation saves itself when all checks pass."),
+    h("form", { class: "row", onsubmit: send }, file, button), progress),
+  panel("Waiting for review", waiting, h("div", { class: "row" }, h("button", { onclick: run(refresh) }, "Refresh")))];
 }
 
 function review({ document_id, ext, pages, draft, notes }) {
@@ -162,7 +206,8 @@ function review({ document_id, ext, pages, draft, notes }) {
 async function quotationsView() {
   const quotes = await api("/api/quotations");
   return [panel("Quotations", table(["Number", "Date", "Supplier", "Lines", "Total TTC", "Validity"], quotes.map(q => row(
-    h("a", { href: `#quotation/${q.id}` }, q.number), q.date, q.supplier, q.lines,
+    h("div", {}, h("a", { href: `#quotation/${q.id}` }, q.number),
+      q.auto ? h("div", { class: "muted" }, q.ocr ? "auto, from scan" : "auto") : null), q.date, q.supplier, q.lines,
     num(money(q.total_ttc, q.currency)), status(q))), "No quotations. Start with Import."))];
 }
 
@@ -278,4 +323,8 @@ async function start() {
 }
 
 window.addEventListener("hashchange", run(route));
+// Clicking the current tab redraws it, for example to leave a review screen.
+document.querySelectorAll("nav a").forEach(a => a.addEventListener("click", () => {
+  if (a.hash === location.hash) run(route)();
+}));
 run(start)();

@@ -1,4 +1,7 @@
-import hashlib
+import json
+import os
+import threading
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 
@@ -7,17 +10,25 @@ from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, Respon
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import auth, db, money, readers, rules
+from . import auth, db, ingest, money, rules
 
 STATIC = Path(__file__).parent / "static"
-MAX_UPLOAD = 20 * 1024 * 1024
-TYPES = {".pdf": (b"%PDF", "application/pdf"), ".xlsx": (b"PK\x03\x04", "application/octet-stream"),
-         ".png": (b"\x89PNG", "image/png"), ".jpg": (b"\xff\xd8\xff", "image/jpeg"),
-         ".jpeg": (b"\xff\xd8\xff", "image/jpeg")}
 
 db.init()
 db.backup()
-app = FastAPI(title="IBB Quotation Intelligence", version="0.2.0", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    stop = threading.Event()
+    if os.environ.get("IBB_WATCH") != "0":
+        ingest.inbox()
+        threading.Thread(target=ingest.watch, args=(stop,), daemon=True).start()
+    yield
+    stop.set()
+
+
+app = FastAPI(title="IBB Quotation Intelligence", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 User = Depends(auth.current_user)
 
@@ -107,45 +118,40 @@ def add_user(body: dict = Body(...), user: str = User):
 @app.post("/api/documents")
 def upload(file: UploadFile = File(...), user: str = User):
     name = Path((file.filename or "").replace("\\", "/")).name
-    ext = Path(name).suffix.lower()
-    if ext not in TYPES:
-        raise HTTPException(400, "Use PDF, XLSX, PNG or JPG. Save .xls and Word files as PDF or XLSX first.")
-    content = file.file.read(MAX_UPLOAD + 1)
-    if len(content) > MAX_UPLOAD:
-        raise HTTPException(413, "File is larger than 20 MB")
-    if not content.startswith(TYPES[ext][0]):
-        raise HTTPException(400, f"This is not a real {ext} file")
-    digest = hashlib.sha256(content).hexdigest()
-    with db.connect() as con:
-        saved = con.execute("""SELECT q.number FROM documents d JOIN quotations q ON q.document_id=d.id
-                               WHERE d.sha256=?""", (digest,)).fetchone()
-    if saved:
-        raise HTTPException(409, f"This exact file is already saved as quotation {saved['number']}")
     try:
-        if ext == ".pdf":
-            draft, notes = readers.read_pdf(content)
-        elif ext == ".xlsx":
-            draft, notes = readers.read_xlsx(content)
-        else:
-            draft, notes = readers.empty_draft(), ["Image: there is no OCR yet, so enter the values by hand."]
-    except Exception:
-        raise HTTPException(400, "The file is damaged or password protected and cannot be read")
-    (db.data_dir() / "documents" / f"{digest}{ext}").write_bytes(content)
+        return ingest.ingest(file.file.read(ingest.MAX_SIZE + 1), name, user)
+    except ingest.Refused as error:
+        raise HTTPException(400, str(error))
+
+
+@app.get("/api/documents")
+def waiting(user: str = User):
     with db.connect() as con:
-        con.execute("""INSERT OR IGNORE INTO documents(sha256,original_name,ext,uploaded_at,uploaded_by)
-                       VALUES(?,?,?,?,?)""",
-                    (digest, name, ext, datetime.now().isoformat(timespec="seconds"), user))
-        document_id = con.execute("SELECT id FROM documents WHERE sha256=?", (digest,)).fetchone()[0]
-        # Reuse the known supplier name when the tax number matches.
-        if draft["supplier_tax_id"]:
-            known = con.execute("SELECT name FROM suppliers WHERE tax_id=?", (draft["supplier_tax_id"],)).fetchone()
-            if known:
-                draft["supplier"] = known["name"]
-    pages = 0
-    if ext == ".pdf":
-        with pymupdf.open(stream=content, filetype="pdf") as pdf:
-            pages = min(pdf.page_count, 30)
-    return {"document_id": document_id, "ext": ext, "pages": pages, "draft": draft, "notes": notes}
+        rows = con.execute("""SELECT d.id document_id, d.original_name, d.uploaded_at, d.message FROM documents d
+            LEFT JOIN quotations q ON q.document_id=d.id WHERE q.id IS NULL ORDER BY d.id DESC""").fetchall()
+    return {"inbox": str(ingest.inbox()), "waiting": [dict(r) for r in rows]}
+
+
+@app.get("/api/documents/{document_id}/review")
+def review(document_id: int, user: str = User):
+    with db.connect() as con:
+        row = con.execute("SELECT * FROM documents WHERE id=?", (document_id,)).fetchone()
+    if not row or not row["draft"]:
+        raise HTTPException(404, "Document not found")
+    return {"document_id": document_id, "ext": row["ext"]} | json.loads(row["draft"])
+
+
+@app.delete("/api/documents/{document_id}")
+def discard(document_id: int, user: str = User):
+    with db.connect() as con:
+        row = con.execute("""SELECT d.* FROM documents d LEFT JOIN quotations q ON q.document_id=d.id
+                             WHERE d.id=? AND q.id IS NULL""", (document_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "No unsaved document with that number")
+        con.execute("DELETE FROM documents WHERE id=?", (document_id,))
+        db.audit(con, user, "discard document", row["original_name"])
+    (db.data_dir() / "documents" / f"{row['sha256']}{row['ext']}").unlink(missing_ok=True)
+    return {"ok": True}
 
 
 @app.get("/api/documents/{document_id}/pages/{number}")
@@ -168,7 +174,7 @@ def document(document_id: int, user: str = User):
     if not row:
         raise HTTPException(404, "Document not found")
     return FileResponse(db.data_dir() / "documents" / f"{row['sha256']}{row['ext']}",
-                        media_type=TYPES[row["ext"]][1], filename=row["original_name"],
+                        media_type=ingest.TYPES[row["ext"]][1], filename=row["original_name"],
                         content_disposition_type="attachment" if row["ext"] == ".xlsx" else "inline")
 
 
@@ -192,32 +198,7 @@ def save(body: dict = Body(...), user: str = User):
             errors.append("This document is already saved")
         if errors or (warnings and body.get("accept_warnings") is not True):
             return JSONResponse({"errors": errors, "warnings": warnings}, status_code=422)
-        supplier = con.execute("SELECT id FROM suppliers WHERE name=?", (head["supplier"],)).fetchone()
-        supplier_id = supplier["id"] if supplier else con.execute(
-            "INSERT INTO suppliers(name,tax_id) VALUES(?,?)",
-            (head["supplier"], head["supplier_tax_id"] or None)).lastrowid
-        quote_id = con.execute(
-            """INSERT INTO quotations(supplier_id,number,date,currency,validity_days,total_ht,total_vat,total_ttc,
-               transport_terms,payment_terms,document_id,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (supplier_id, head["number"], head["date"], head["currency"], head["validity_days"],
-             money.text(head["total_ht"]), money.text(head["total_vat"]), money.text(head["total_ttc"]),
-             head["transport_terms"], head["payment_terms"], document_row["id"], user,
-             datetime.now().isoformat(timespec="seconds"))).lastrowid
-        for line_no, item in enumerate(head["items"], 1):
-            key = rules.ref_key(item["reference"])
-            product = con.execute("SELECT id FROM products WHERE ref_key=?", (key,)).fetchone() if key else None
-            product_id = product["id"] if product else con.execute(
-                "INSERT INTO products(ref_key,reference,name,brand) VALUES(?,?,?,?)",
-                (key, item["reference"] or None, " ".join(item["description"].split()), item["brand"] or None)
-            ).lastrowid
-            con.execute(
-                """INSERT INTO items(quotation_id,product_id,line_no,reference,description,brand,quantity,unit,
-                   list_price,discount,unit_price,line_total,vat_rate,availability)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (quote_id, product_id, line_no, item["reference"], item["description"], item["brand"],
-                 money.text(item["quantity"]), item["unit"], money.text(item["list_price"]),
-                 money.text(item["discount"]), money.text(item["unit_price"]), money.text(item["line_total"]),
-                 money.text(item["vat_rate"]), item["availability"]))
+        quote_id = ingest.insert(con, head, document_row["id"], user)
         db.audit(con, user, "save quotation", f"{head['supplier']} {head['number']}"
                  + (f"; accepted warnings: {' | '.join(warnings)}" if warnings else ""))
     return {"id": quote_id}
@@ -227,8 +208,9 @@ def save(body: dict = Body(...), user: str = User):
 @app.get("/api/quotations")
 def quotations(user: str = User):
     with db.connect() as con:
-        rows = con.execute("""SELECT q.*, s.name supplier, COUNT(i.id) lines FROM quotations q
+        rows = con.execute("""SELECT q.*, s.name supplier, COUNT(i.id) lines, d.auto, d.ocr FROM quotations q
             JOIN suppliers s ON s.id=q.supplier_id LEFT JOIN items i ON i.quotation_id=q.id
+            LEFT JOIN documents d ON d.id=q.document_id
             GROUP BY q.id ORDER BY q.date DESC, q.id DESC""").fetchall()
     return [dict(r) | rules.expiry(r["date"], r["validity_days"]) for r in rows]
 
@@ -254,6 +236,8 @@ def delete_quotation(quote_id: int, user: str = User):
         if con.execute("""SELECT 1 FROM purchases p JOIN items i ON i.id=p.item_id
                           WHERE i.quotation_id=?""", (quote_id,)).fetchone():
             raise HTTPException(409, "Purchases are recorded on this quotation. Delete them first.")
+        con.execute("""UPDATE documents SET status='review', auto=0, message='Quotation deleted: check and save again'
+                       WHERE id=(SELECT document_id FROM quotations WHERE id=?)""", (quote_id,))
         con.execute("DELETE FROM quotations WHERE id=?", (quote_id,))
         con.execute("DELETE FROM products WHERE id NOT IN (SELECT product_id FROM items)")
         drop_small_groups(con)
@@ -275,13 +259,15 @@ def dashboard(user: str = User):
                                 FROM quotations q JOIN suppliers s ON s.id=q.supplier_id""").fetchall()
         purchases = list_purchases(con)
         suppliers = con.execute("SELECT COUNT(DISTINCT supplier_id) FROM quotations").fetchone()[0]
+        to_review = con.execute("""SELECT COUNT(*) FROM documents d LEFT JOIN quotations q ON q.document_id=d.id
+                                   WHERE q.id IS NULL""").fetchone()[0]
     expiring = [dict(q) | rules.expiry(q["date"], q["validity_days"]) for q in quotes]
     spend: dict = {}
     for p in purchases:
         total = spend.setdefault(p["currency"], [money.parse("0"), money.parse("0")])
         total[0] += money.parse(p["total"])
         total[1] += money.parse(p["below_quote"])
-    return {"quotations": len(quotes), "suppliers": suppliers,
+    return {"quotations": len(quotes), "suppliers": suppliers, "to_review": to_review,
             "expiring": [q for q in expiring if q["status"] == "expiring"],
             "expired": sum(q["status"] == "expired" for q in expiring),
             "savings": [{"products": b["products"]} | s for b in blocks for s in b["savings"]],

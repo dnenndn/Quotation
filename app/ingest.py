@@ -1,0 +1,163 @@
+"""Read a document and save it without help when every check passes."""
+import hashlib
+import json
+import logging
+import shutil
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import pymupdf
+
+from . import db, money, readers, rules
+
+MAX_SIZE = 20 * 1024 * 1024
+MIN_CONFIDENCE = 0.9
+TYPES = {".pdf": (b"%PDF", "application/pdf"), ".xlsx": (b"PK\x03\x04", "application/octet-stream"),
+         ".png": (b"\x89PNG", "image/png"), ".jpg": (b"\xff\xd8\xff", "image/jpeg"),
+         ".jpeg": (b"\xff\xd8\xff", "image/jpeg")}
+lock = threading.Lock()  # one document at a time: OCR and duplicate checks are not parallel-safe
+log = logging.getLogger("ibb")
+
+
+class Refused(ValueError):
+    pass
+
+
+def insert(con, head: dict, document_id: int, user: str) -> int:
+    supplier = con.execute("SELECT id FROM suppliers WHERE name=?", (head["supplier"],)).fetchone()
+    supplier_id = supplier["id"] if supplier else con.execute(
+        "INSERT INTO suppliers(name,tax_id) VALUES(?,?)",
+        (head["supplier"], head["supplier_tax_id"] or None)).lastrowid
+    quote_id = con.execute(
+        """INSERT INTO quotations(supplier_id,number,date,currency,validity_days,total_ht,total_vat,total_ttc,
+           transport_terms,payment_terms,document_id,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (supplier_id, head["number"], head["date"], head["currency"], head["validity_days"],
+         money.text(head["total_ht"]), money.text(head["total_vat"]), money.text(head["total_ttc"]),
+         head["transport_terms"], head["payment_terms"], document_id, user,
+         datetime.now().isoformat(timespec="seconds"))).lastrowid
+    for line_no, item in enumerate(head["items"], 1):
+        key = rules.ref_key(item["reference"])
+        product = con.execute("SELECT id FROM products WHERE ref_key=?", (key,)).fetchone() if key else None
+        product_id = product["id"] if product else con.execute(
+            "INSERT INTO products(ref_key,reference,name,brand) VALUES(?,?,?,?)",
+            (key, item["reference"] or None, " ".join(item["description"].split()), item["brand"] or None)
+        ).lastrowid
+        con.execute(
+            """INSERT INTO items(quotation_id,product_id,line_no,reference,description,brand,quantity,unit,
+               list_price,discount,unit_price,line_total,vat_rate,availability)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (quote_id, product_id, line_no, item["reference"], item["description"], item["brand"],
+             money.text(item["quantity"]), item["unit"], money.text(item["list_price"]),
+             money.text(item["discount"]), money.text(item["unit_price"]), money.text(item["line_total"]),
+             money.text(item["vat_rate"]), item["availability"]))
+    con.execute("UPDATE documents SET status='saved' WHERE id=?", (document_id,))
+    return quote_id
+
+
+def pages_in(content: bytes, ext: str) -> int:
+    if ext != ".pdf":
+        return 0
+    with pymupdf.open(stream=content, filetype="pdf") as pdf:
+        return min(pdf.page_count, 30)
+
+
+def ingest(content: bytes, name: str, user: str) -> dict:
+    ext = Path(name).suffix.lower()
+    if ext not in TYPES:
+        raise Refused("Use PDF, XLSX, PNG or JPG. Save .xls and Word files as PDF or XLSX first.")
+    if len(content) > MAX_SIZE:
+        raise Refused("File is larger than 20 MB")
+    if not content.startswith(TYPES[ext][0]):
+        raise Refused(f"This is not a real {ext} file")
+    digest = hashlib.sha256(content).hexdigest()
+    with lock:
+        with db.connect() as con:
+            known = con.execute("""SELECT d.id, d.message, q.id quote_id, q.number FROM documents d
+                LEFT JOIN quotations q ON q.document_id=d.id WHERE d.sha256=?""", (digest,)).fetchone()
+        if known:
+            if known["quote_id"]:
+                return {"status": "duplicate", "document_id": known["id"], "quotation_id": known["quote_id"],
+                        "message": f"Already saved as quotation {known['number']}"}
+            return {"status": "review", "document_id": known["id"], "message": known["message"]}
+        try:
+            if ext == ".pdf":
+                draft, notes, used_ocr = readers.read_pdf(content)
+            elif ext == ".xlsx":
+                (draft, notes), used_ocr = readers.read_xlsx(content), False
+            else:
+                draft, notes, used_ocr = readers.read_image(content)
+            pages = pages_in(content, ext)
+        except Exception:
+            log.exception("Could not read %s", name)
+            raise Refused("The file is damaged or password protected and cannot be read") from None
+        (db.data_dir() / "documents" / f"{digest}{ext}").write_bytes(content)
+
+        confidence = min((item.pop("confidence", 1.0) for item in draft["items"]), default=1.0)
+        with db.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            # Reuse the known supplier name when the tax number matches.
+            if draft["supplier_tax_id"]:
+                supplier = con.execute("SELECT name FROM suppliers WHERE tax_id=?",
+                                       (draft["supplier_tax_id"],)).fetchone()
+                if supplier:
+                    draft["supplier"] = supplier["name"]
+            head, errors, warnings = rules.check(con, draft)
+            doubts = errors + warnings
+            if not doubts and (head["total_ht"] is None or head["total_ttc"] is None):
+                doubts.append("Totals were not found")
+            if not doubts and confidence < MIN_CONFIDENCE:
+                doubts.append("Some characters in the scan are unclear: check the references")
+            message = "; ".join(notes + doubts) or "Saved automatically"
+            document_id = con.execute(
+                """INSERT INTO documents(sha256,original_name,ext,uploaded_at,uploaded_by,status,message,
+                   draft,ocr,auto) VALUES(?,?,?,?,?,'review',?,?,?,?)""",
+                (digest, name, ext, datetime.now().isoformat(timespec="seconds"), user, message,
+                 json.dumps({"draft": draft, "notes": notes, "pages": pages}), int(used_ocr), int(not doubts))
+            ).lastrowid
+            result = {"status": "review", "document_id": document_id, "message": message}
+            if not doubts:
+                result.update(status="saved", quotation_id=insert(con, head, document_id, user))
+                db.audit(con, user, "save quotation automatically", f"{head['supplier']} {head['number']}")
+        return result
+
+
+# ---------- watched folder ----------
+def inbox() -> Path:
+    root = db.data_dir() / "inbox"
+    for folder in (root, root / "done", root / "review", root / "failed"):
+        folder.mkdir(exist_ok=True)
+    return root
+
+
+def scan_inbox(settle_seconds: float = 5) -> None:
+    root = inbox()
+    for path in sorted(root.iterdir()):
+        if not path.is_file() or path.name.startswith((".", "~")):
+            continue
+        try:
+            if time.time() - path.stat().st_mtime < settle_seconds:
+                continue  # still being copied
+            with path.open("rb") as handle:
+                content = handle.read(MAX_SIZE + 1)
+            try:
+                result = ingest(content, path.name, "inbox")
+                folder = "review" if result["status"] == "review" else "done"
+            except Refused as error:
+                log.warning("%s: %s", path.name, error)
+                folder = "failed"
+            target = root / folder / path.name
+            if target.exists():
+                target = target.with_name(f"{datetime.now():%Y%m%d-%H%M%S}-{path.name}")
+            shutil.move(path, target)
+        except Exception:  # one bad or locked file must not stop the watcher
+            log.exception("Could not process %s", path.name)
+
+
+def watch(stop: threading.Event, every: float = 5) -> None:
+    while not stop.wait(every):
+        try:
+            scan_inbox()
+        except Exception:
+            log.exception("Inbox scan failed")

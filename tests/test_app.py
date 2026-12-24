@@ -6,7 +6,7 @@ import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
-from app import auth, db, money
+from app import auth, db, ingest, money, ocr
 from app.main import app
 
 HEADERS = {"X-IBB": "1"}
@@ -59,9 +59,21 @@ def upload(client, content, name="q.pdf"):
     return client.post("/api/documents", files={"file": (name, content)})
 
 
+def plain_pdf(marker) -> bytes:
+    """A layout the reader does not know, so it waits for review."""
+    doc = pymupdf.open()
+    doc.new_page().insert_text((50, 50), f"Some other supplier layout, reference {marker}")
+    return doc.tobytes()
+
+
+def review_of(client, content):
+    result = upload(client, content).json()
+    return result, client.get(f"/api/documents/{result['document_id']}/review").json()
+
+
 def save(client, number="2030/0001", supplier="TEST TRADING", price="100", ref="ABC-100", currency="TND",
          date="2030-01-01", unit="pcs"):
-    document = upload(client, make_pdf(f"{supplier}-{number}-{price}-{date}")).json()["document_id"]
+    document = upload(client, plain_pdf(f"{supplier}-{number}-{price}-{date}")).json()["document_id"]
     draft = {"supplier": supplier, "number": number, "date": date, "currency": currency, "validity_days": "15",
              "total_ht": price, "total_ttc": price,
              "items": [{"reference": ref, "description": f"Part {ref}", "quantity": "1", "unit": unit,
@@ -76,7 +88,7 @@ def test_amounts(text, expected):
 
 
 def test_reads_pdf_including_cut_off_price(client):
-    draft = upload(client, make_pdf()).json()["draft"]
+    draft = review_of(client, make_pdf())[1]["draft"]
     assert (draft["supplier"], draft["number"], draft["date"]) == ("TEST TRADING", "2030/0001", "2030-03-05")
     assert draft["total_ttc"] == "1428.000"
     item = draft["items"][0]
@@ -85,8 +97,8 @@ def test_reads_pdf_including_cut_off_price(client):
 
 
 def test_page_preview(client):
-    result = upload(client, make_pdf()).json()
-    assert result["pages"] == 1
+    result, data = review_of(client, make_pdf())
+    assert data["pages"] == 1
     image = client.get(f"/api/documents/{result['document_id']}/pages/1")
     assert image.content.startswith(b"\x89PNG")
     assert client.get(f"/api/documents/{result['document_id']}/pages/2").status_code == 404
@@ -98,7 +110,9 @@ def test_reads_excel(client):
     book.active.append(["X1", "Valve", 2, 10.5])
     buffer = io.BytesIO()
     book.save(buffer)
-    items = upload(client, buffer.getvalue(), "q.xlsx").json()["draft"]["items"]
+    result = upload(client, buffer.getvalue(), "q.xlsx").json()
+    assert result["status"] == "review"
+    items = client.get(f"/api/documents/{result['document_id']}/review").json()["draft"]["items"]
     assert items[0]["unit_price"] == "10.500" and items[0]["quantity"] == "2.000"
 
 
@@ -108,23 +122,51 @@ def test_rejects_wrong_files(client):
     assert upload(client, b"x", "q.docx").status_code == 400
 
 
-def test_save_needs_confirmation_and_blocks_duplicates(client):
-    result = upload(client, make_pdf()).json()
-    draft = result["draft"] | {"total_ht": "999"}
+def test_clean_pdf_saves_itself_once(client):
+    content = make_pdf()
+    result = upload(client, content).json()
+    assert result["status"] == "saved"
+    assert client.get("/api/quotations").json()[0]["auto"] == 1
+    assert upload(client, content).json()["status"] == "duplicate"
+    assert len(client.get("/api/quotations").json()) == 1
+
+
+def test_doubtful_document_waits_and_needs_confirmation(client):
+    result, data = review_of(client, plain_pdf("x"))
+    assert result["status"] == "review" and len(client.get("/api/documents").json()["waiting"]) == 1
+    draft = data["draft"] | {"supplier": "A", "number": "1", "date": "2030-01-01", "total_ht": "999",
+                             "total_ttc": "999", "items": [{"description": "d", "quantity": "1", "unit_price": "5"}]}
     body = {"document_id": result["document_id"], "draft": draft}
     refused = client.post("/api/quotations", json=body)
     assert refused.status_code == 422 and refused.json()["warnings"]
     assert client.post("/api/quotations", json=body | {"accept_warnings": True}).status_code == 200
-    assert upload(client, make_pdf()).status_code in (200, 409)
-    again = client.post("/api/check", json=draft).json()
-    assert any("already saved" in e for e in again["errors"])
+    assert client.get("/api/documents").json()["waiting"] == []
+    assert any("already saved" in e for e in client.post("/api/check", json=draft).json()["errors"])
 
 
-def test_same_file_is_refused_after_saving(client):
-    content = make_pdf()
-    result = upload(client, content).json()
-    client.post("/api/quotations", json={"document_id": result["document_id"], "draft": result["draft"]})
-    assert upload(client, content).status_code == 409
+def test_watched_folder(client):
+    root = ingest.inbox()
+    (root / "good.pdf").write_bytes(make_pdf("2030/0007"))
+    (root / "other.pdf").write_bytes(plain_pdf("y"))
+    (root / "bad.pdf").write_bytes(b"junk")
+    ingest.scan_inbox(settle_seconds=0)
+    assert (root / "done" / "good.pdf").exists()
+    assert (root / "review" / "other.pdf").exists()
+    assert (root / "failed" / "bad.pdf").exists()
+    assert len(client.get("/api/quotations").json()) == 1
+
+
+@pytest.mark.skipif(not ocr.available(), reason="OCR not installed")
+def test_scanned_pdf_is_read(client):
+    with pymupdf.open(stream=make_pdf("2030/0009"), filetype="pdf") as source:
+        picture = source[0].get_pixmap(dpi=250)
+    scan = pymupdf.open()
+    page = scan.new_page(width=612, height=792)
+    page.insert_image(page.rect, pixmap=picture)
+    result = upload(client, scan.tobytes(deflate=True)).json()
+    draft = client.get(f"/api/documents/{result['document_id']}/review").json()["draft"]
+    assert draft["items"], result
+    assert (draft["items"][0]["reference"], draft["items"][0]["unit_price"]) == ("ABC-100", "1200.000")
 
 
 def test_price_change_only_within_same_supplier_currency_and_unit(client):

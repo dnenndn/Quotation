@@ -1,4 +1,4 @@
-# IBB Quotation Intelligence 0.2
+# IBB Quotation Intelligence 0.3
 
 Keeps supplier quotations, compares prices and records what was really bought. Runs on one PC; others use it over the local network.
 
@@ -9,7 +9,9 @@ Keeps supplier quotations, compares prices and records what was really bought. R
 4. Other PCs open `http://SERVER-IP:8088`. Allow TCP 8088 in Windows Firewall for the private network only.
 
 ## How to use it
-1. **Import** a PDF, XLSX or image. Compare the fields with the original, then save.
+1. **Import** one or many files, or copy them into `data/inbox` on the server PC while the app runs.
+   A document saves itself when every check passes; otherwise it waits under **Import → Waiting for review**.
+   Inbox files are moved to `done`, `review` or `failed`.
 2. **Compare prices.** The same reference is grouped automatically. Different references are grouped only when you mark them equivalent, after checking technical compatibility.
 3. **Quotations → Record purchase** for what you actually ordered and paid.
 
@@ -19,7 +21,7 @@ Keeps supplier quotations, compares prices and records what was really bought. R
 | PDF with the columns Désignation / Qté / P.U. HT / % REM / Montant HT / TVA | Header and lines filled in |
 | Other text PDF | Some header fields; add lines by hand |
 | XLSX with description, quantity and unit price headings (first sheet) | Lines filled in; type the header |
-| Scanned PDF or image | Shown for typing by hand (no OCR) |
+| Scanned PDF or photo | Read offline by OCR (first 8 pages), then the same rules as above |
 
 `.xls` and Word files are not accepted: save them as PDF or XLSX.
 
@@ -34,7 +36,10 @@ Everything is in the `data` folder, which Git ignores. The database is copied to
 ## Limits
 - All users have the same rights.
 - The connection is plain HTTP: use it on a trusted network only, never open it to the internet.
-- No AI is used yet.
+- Nothing is saved automatically if a field is missing, a total does not add up or the scan is unclear.
+  Checks cannot catch every misread reference, so spot-check quotations marked "auto, from scan".
+- OCR was tested on clean, straight pages, not on tilted or poor photos.
+- Product equivalence is never decided automatically.
 - A wrong quotation is corrected by deleting it and importing the file again.
 
 ## Tests

@@ -1,12 +1,13 @@
 """Turn a document into a DRAFT quotation. Nothing here is saved: a person reviews it first."""
 import io
 import re
+import unicodedata
 from datetime import datetime
 
 import pymupdf
 import openpyxl
 
-from . import money
+from . import money, ocr
 
 
 def empty_draft() -> dict:
@@ -49,17 +50,23 @@ def _join(words) -> str:
     return " ".join(w[4] for w in words)
 
 
-def _column_table(page):
+def _plain(word: str) -> str:
+    """Lower case without accents: OCR often drops them."""
+    return "".join(c for c in unicodedata.normalize("NFD", word.lower()) if not unicodedata.combining(c))
+
+
+def _column_table(words, height):
     """Read the 'Désignation / Qté / P.U. HT / % REM / ...' table by column position."""
-    lines = _lines(page.get_text("words"))
-    header = next((l for l in lines if {"Désignation", "Qté"} <= {w[4] for w in l}), None)
+    lines = _lines(words)
+    header = next((l for l in lines if {"designation", "qte"} <= {_plain(w[4]) for w in l}), None)
     if not header:
         return []
     starts = {}
     amounts = []
-    for x, *_, word, _b, _l, _n in header:
-        if word in ("Qté", "P.U.", "%", "TVA", "DISPONIBILITE"):
-            starts[word] = x
+    names = {"qte": "Qté", "p.u.": "P.U.", "%": "%", "tva": "TVA", "disponibilite": "DISPONIBILITE"}
+    for x, word in ((w[0], w[4]) for w in header):
+        if _plain(word) in names:
+            starts[names[_plain(word)]] = x
         elif word.startswith("P.U.A"):
             starts["net"] = x
         elif word == "Montant":
@@ -74,21 +81,27 @@ def _column_table(page):
         return [name for name, left in bounds if word[0] >= left][-1]
 
     top = header[0][1]
-    footer = next((l[0][1] for l in lines if l[0][1] > top and l[0][4] == "Code"), page.rect.height)
+    footer = next((l[0][1] for l in lines if l[0][1] > top and l[0][4] == "Code"), height)
     body = [w for l in lines for w in l if top + 8 < w[1] < footer - 4]
     anchors = sorted(w[1] for w in body if w[0] < 20 and w[4].isdigit())
     items = []
     for index, anchor in enumerate(anchors):
         end = anchors[index + 1] - 6 if index + 1 < len(anchors) else footer - 4
         cells = {name: [] for name, _ in bounds}
+        scores = []
         for line in _lines([w for w in body if anchor - 6 <= w[1] < end]):
             parts = {}
             for word in line:
                 if not (word[0] < 20 and word[4].isdigit()):
                     parts.setdefault(column(word), []).append(word)
-            for name, words in parts.items():
-                cells[name].append(_join(words))
+            for name, found in parts.items():
+                # Lowest OCR confidence of the values that arithmetic cannot verify or that feed it.
+                if len(found[0]) == 6 and (name in ("quantity", "line_total") or
+                                           (name == "designation" and not cells[name])):
+                    scores.extend(w[5] for w in found)
+                cells[name].append(_join(found))
         item = empty_item()
+        item["confidence"] = min(scores, default=1.0)
         designation = cells["designation"]
         if designation:
             # Keep the supplier's own wording, line by line.
@@ -110,30 +123,26 @@ def _column_table(page):
     return items
 
 
-def read_pdf(content: bytes) -> tuple[dict, list[str]]:
+def _parse(pages) -> tuple[dict, list[str]]:
+    """pages: list of (words, width, height, text)."""
     draft = empty_draft()
-    with pymupdf.open(stream=content, filetype="pdf") as doc:
-        if doc.page_count > 100:
-            return draft, ["This PDF has more than 100 pages. Enter the values by hand."]
-        text = "\n".join(page.get_text() for page in doc)
-        if len(text.strip()) < 30:
-            return draft, ["This looks like a scan. There is no OCR yet: enter the values from the original."]
-        first = doc[0]
-        for page in doc:
-            draft["items"].extend(_column_table(page))
-        for line in _lines(first.get_text("words")):
-            joined = _join(line)
-            for label, key in (("Total HT", "total_ht"), ("Total TVA", "total_vat"), ("Total TTC", "total_ttc")):
-                if label in joined:
-                    start = next((i for i in range(len(line) - 1)
-                                  if f"{line[i][4]} {line[i + 1][4]}" == label), None)
-                    if start is not None:
-                        draft[key] = _number(_join(line[start + 2:]))
-            # The supplier's tax number is in the right-hand header; the customer's is on the left.
-            right = _join(w for w in line if w[0] > first.rect.width / 2)
-            tax = re.search(r"M\.F\s*:\s*(\S+)", right)
-            if tax and not draft["supplier_tax_id"]:
-                draft["supplier_tax_id"] = tax.group(1)
+    text = "\n".join(page[3] for page in pages)
+    for words, width, height, _ in pages:
+        draft["items"].extend(_column_table(words, height))
+    words, width = pages[0][0], pages[0][1]
+    for line in _lines(words):
+        joined = _join(line)
+        for label, key in (("Total HT", "total_ht"), ("Total TVA", "total_vat"), ("Total TTC", "total_ttc")):
+            if label in joined:
+                start = next((i for i in range(len(line) - 1)
+                              if f"{line[i][4]} {line[i + 1][4]}" == label), None)
+                if start is not None:
+                    draft[key] = _number(_join(line[start + 2:]))
+        # The supplier's tax number is in the right-hand header; the customer's is on the left.
+        right = _join(w for w in line if w[0] > width / 2)
+        tax = re.search(r"M\.F\s*:\s*(\S+)", right)
+        if tax and not draft["supplier_tax_id"]:
+            draft["supplier_tax_id"] = tax.group(1)
 
     def find(pattern):
         match = re.search(pattern, text)
@@ -148,6 +157,44 @@ def read_pdf(content: bytes) -> tuple[dict, list[str]]:
         draft["transport_terms"] = " ".join(part.strip() for part in pickup.groups() if part)
     notes = [] if draft["items"] else ["The line table of this layout is not recognised: add the lines by hand."]
     return draft, notes
+
+
+def _ocr_page(image: bytes, scale: float, width: float, height: float):
+    words = ocr.read_image(image, scale)
+    return words, width, height, "\n".join(_join(line) for line in _lines(words))
+
+
+def read_pdf(content: bytes) -> tuple[dict, list[str], bool]:
+    """Return (draft, notes, used_ocr)."""
+    with pymupdf.open(stream=content, filetype="pdf") as doc:
+        if doc.page_count > 100:
+            return empty_draft(), ["This PDF has more than 100 pages. Enter the values by hand."], False
+        pages, scanned = [], False
+        for number, page in enumerate(doc):
+            text = page.get_text()
+            if len(text.strip()) >= 30:
+                pages.append((page.get_text("words"), page.rect.width, page.rect.height, text))
+            elif number < 8 and ocr.available():
+                scanned = True
+                dpi = min(250, int(3000 * 72 / max(page.rect.width, page.rect.height)))
+                pages.append(_ocr_page(page.get_pixmap(dpi=dpi).tobytes("png"), 72 / dpi,
+                                       page.rect.width, page.rect.height))
+    if not pages:
+        return empty_draft(), ["This is a scan and the OCR component is not installed."], False
+    draft, notes = _parse(pages)
+    return draft, notes, scanned
+
+
+def read_image(content: bytes) -> tuple[dict, list[str], bool]:
+    if not ocr.available():
+        return empty_draft(), ["The OCR component is not installed: enter the values by hand."], False
+    picture = pymupdf.Pixmap(content)
+    if picture.width * picture.height > 40_000_000:
+        return empty_draft(), ["This image is too large to read. Enter the values by hand."], False
+    # Treat the photo as a page of A4 width.
+    scale = 612 / picture.width
+    draft, notes = _parse([_ocr_page(content, scale, 612, picture.height * scale)])
+    return draft, notes, True
 
 
 HEADINGS = {
