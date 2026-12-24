@@ -5,7 +5,7 @@ Keeps supplier quotations, compares prices and records what was really bought. R
 ## Start on Windows
 1. Install Python 3.11 or newer from python.org, ticking **Add python.exe to PATH**.
 2. Run `run_windows.bat` (the first run needs internet to install the libraries).
-3. **On that PC**, open <http://localhost:8088> and create the first user.
+3. **On that PC**, open <http://localhost:8088>.
 4. Other PCs open `http://SERVER-IP:8088`. Allow TCP 8088 in Windows Firewall for the private network only.
 
 ## How to use it
@@ -47,7 +47,8 @@ the document are removed, and nothing read by AI is saved until you confirm it. 
 Everything is in the `data` folder, which Git ignores. The database is copied to `data/backups` at each start (last 14 kept). Original documents are **not** in that copy, so back up the whole `data` folder to another disk.
 
 ## Limits
-- All users have the same rights.
+- **There is no sign-in.** Anyone who can reach port 8088 can see, add and delete quotations. To allow only
+  the server PC, change `--host 0.0.0.0` to `--host 127.0.0.1` in `run_windows.bat`.
 - The connection is plain HTTP: use it on a trusted network only, never open it to the internet.
 - Nothing is saved automatically if a field is missing, a total does not add up or the scan is unclear.
   Checks cannot catch every misread reference, so spot-check quotations marked "auto, from scan".

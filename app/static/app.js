@@ -37,7 +37,6 @@ async function api(path, { method = "GET", json, form } = {}) {
   const response = await fetch(path, options);
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    if (response.status === 401 && path !== "/api/login") setTimeout(start, 0);
     const problems = data.errors ? [...data.errors, ...data.warnings] : [data.detail || "Something went wrong"];
     throw new Error(problems.join(" · "));
   }
@@ -55,18 +54,6 @@ const field = (label, value = "", props = {}) => {
   input.value = value ?? "";
   return { input, node: h("label", {}, label, input) };
 };
-
-function signInView(setup) {
-  const name = field("Your name", "", { autocomplete: "username", required: true });
-  const password = field("Password (8 characters or more)", "", { type: "password", required: true });
-  $("view").replaceChildren(h("section", { class: "panel login" },
-    h("h2", {}, setup ? "Create the first user" : "Sign in"),
-    h("form", { onsubmit: run(async () => {
-      await api(setup ? "/api/setup" : "/api/login",
-        { method: "POST", json: { name: name.input.value, password: password.input.value } });
-      await start();
-    }) }, name.node, password.node, h("button", { class: "primary" }, setup ? "Create" : "Sign in"))));
-}
 
 async function dashboard() {
   const d = await api("/api/dashboard");
@@ -319,22 +306,11 @@ async function purchasesView() {
       }) }, "Delete"))), "Open a quotation and use Record purchase."))];
 }
 
-async function usersView() {
-  const name = field("Name", "", { required: true, autocomplete: "off" });
-  const password = field("Password (8 characters or more)", "", { type: "password", required: true, autocomplete: "new-password" });
-  return [panel("Add a user", h("form", { onsubmit: run(async () => {
-    await api("/api/users", { method: "POST", json: { name: name.input.value, password: password.input.value } });
-    say(`User ${name.input.value} added.`);
-    name.input.value = password.input.value = "";
-  }) }, h("div", { class: "fields" }, name.node, password.node), h("div", { class: "row" }, h("button", { class: "primary" }, "Add"))))];
-}
-
 const views = { dashboard, import: importView, quotations: quotationsView, quotation: quotationView,
-  comparison: comparisonView, purchases: purchasesView, users: usersView };
+  comparison: comparisonView, purchases: purchasesView };
 let turn = 0;
 
 async function route() {
-  if ($("tabs").hidden) return;  // signed out
   const [name, id] = (location.hash.slice(1) || "dashboard").split("/");
   const mine = ++turn;
   document.querySelectorAll("nav a").forEach(a => a.classList.toggle("active", a.hash === `#${name}`));
@@ -342,21 +318,9 @@ async function route() {
   if (mine === turn) $("view").replaceChildren(...content);
 }
 
-async function start() {
-  const session = await api("/api/session");
-  $("tabs").hidden = !session.user;
-  $("who").replaceChildren(...(session.user ? [`${session.user} `, h("button", { onclick: run(async () => {
-    await api("/api/logout", { method: "POST" });
-    await start();
-  }) }, "Sign out")] : []));
-  if (session.user) return route();
-  if (session.needs_setup && !session.local) return say("Create the first user on the server PC, at http://localhost:8088");
-  signInView(session.needs_setup);
-}
-
 window.addEventListener("hashchange", run(route));
 // Clicking the current tab redraws it, for example to leave a review screen.
 document.querySelectorAll("nav a").forEach(a => a.addEventListener("click", () => {
   if (a.hash === location.hash) run(route)();
 }));
-run(start)();
+run(route)();

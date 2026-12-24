@@ -6,7 +6,7 @@ import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
-from app import auth, db, ingest, money, ocr
+from app import db, ingest, money, ocr
 from app.main import app
 
 HEADERS = {"X-IBB": "1"}
@@ -16,11 +16,7 @@ HEADERS = {"X-IBB": "1"}
 def client():
     db.db_path().unlink(missing_ok=True)
     db.init()
-    auth.sessions.clear()
-    auth.failures.clear()
-    c = TestClient(app, client=("127.0.0.1", 5000), headers=HEADERS)
-    assert c.post("/api/setup", json={"name": "tester", "password": "password123"}).status_code == 200
-    return c
+    return TestClient(app, client=("127.0.0.1", 5000), base_url="http://localhost:8088", headers=HEADERS)
 
 
 def make_pdf(number="2030/0001") -> bytes:
@@ -193,7 +189,7 @@ def test_equivalents_are_manual_and_reversible(client):
     ids = [b["products"][0]["id"] for b in blocks]
     client.post("/api/equivalents", json={"product_ids": ids, "note": "checked"})
     (block,) = client.get("/api/comparison").json()
-    assert block["savings"][0]["per_unit"] == "40.000" and block["approved_by"] == "tester"
+    assert block["savings"][0]["per_unit"] == "40.000" and block["approved_by"] == "server PC"
     client.delete(f"/api/equivalents/{ids[0]}")
     assert len(client.get("/api/comparison").json()) == 2
 
@@ -208,15 +204,11 @@ def test_purchases(client):
     assert client.delete(f"/api/quotations/{quote}").status_code == 409
 
 
-def test_access_control(client):
-    stranger = TestClient(app, client=("192.168.1.20", 5000), headers=HEADERS)
-    assert stranger.get("/api/quotations").status_code == 401
-    assert stranger.get("/api/documents/1").status_code == 401
-    assert stranger.post("/api/setup", json={"name": "x", "password": "password123"}).status_code == 403
-    assert client.post("/api/logout", headers={"X-IBB": ""}).status_code == 403
-    for _ in range(5):
-        stranger.post("/api/login", json={"name": "tester", "password": "wrong"})
-    assert stranger.post("/api/login", json={"name": "tester", "password": "password123"}).status_code == 429
+def test_no_sign_in_but_other_web_sites_are_refused(client):
+    assert client.get("/api/quotations").status_code == 200
+    assert client.get("/api/quotations", headers={"host": "192.168.1.10:8088"}).status_code == 200
+    assert client.get("/api/quotations", headers={"host": "evil.example.com"}).status_code == 403
+    assert client.put("/api/watch", json={"folder": ""}, headers={"X-IBB": ""}).status_code == 403
 
 
 def test_watched_user_folder_reads_new_files_and_leaves_them(client, tmp_path):
@@ -239,6 +231,5 @@ def test_watched_user_folder_reads_new_files_and_leaves_them(client, tmp_path):
 def test_watched_folder_setting_is_restricted(client, tmp_path):
     assert client.put("/api/watch", json={"folder": str(tmp_path / "missing")}).status_code == 400
     assert client.put("/api/watch", json={"folder": str(db.data_dir())}).status_code == 400
-    other = TestClient(app, client=("192.168.1.9", 5), headers=HEADERS)
-    other.post("/api/login", json={"name": "tester", "password": "password123"})
+    other = TestClient(app, client=("192.168.1.9", 5), base_url="http://192.168.1.2:8088", headers=HEADERS)
     assert other.put("/api/watch", json={"folder": str(tmp_path)}).status_code == 403

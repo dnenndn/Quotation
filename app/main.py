@@ -1,5 +1,7 @@
+import ipaddress
 import json
 import os
+import socket
 import threading
 from contextlib import asynccontextmanager
 from datetime import date, datetime
@@ -10,7 +12,7 @@ from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, Respon
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, auth, db, ingest, money, rules
+from . import ai, db, ingest, money, rules
 
 STATIC = Path(__file__).parent / "static"
 
@@ -31,11 +33,35 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="IBB Quotation Intelligence", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
-User = Depends(auth.current_user)
+
+
+def is_local(request: Request) -> bool:
+    return bool(request.client) and request.client.host in ("127.0.0.1", "::1")
+
+
+def who(request: Request) -> str:
+    """There is no sign-in: the history records which computer made a change."""
+    return "server PC" if is_local(request) or not request.client else request.client.host
+
+
+def known_host(header: str) -> bool:
+    # Stops a web page from reaching the app through a domain name that points at this PC.
+    name = header.rsplit(":", 1)[0] if header.count(":") == 1 or header.startswith("[") else header
+    name = name.strip("[]").lower()
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return name in ("localhost", socket.gethostname().lower(), socket.gethostname().lower() + ".local")
+
+
+User = Depends(who)
 
 
 @app.middleware("http")
 async def protect(request: Request, call_next):
+    if not known_host(request.headers.get("host", "")):
+        return JSONResponse({"detail": "Open the app by the server PC's name or IP address"}, status_code=403)
     # Other web sites cannot send this custom header, which blocks cross-site requests.
     if request.method not in ("GET", "HEAD") and request.headers.get("x-ibb") != "1":
         return JSONResponse({"detail": "Request refused"}, status_code=403)
@@ -55,64 +81,6 @@ def home():
 @app.get("/favicon.ico")
 def favicon():
     return Response(status_code=204)
-
-
-# ---------- users ----------
-def is_local(request: Request) -> bool:
-    return bool(request.client) and request.client.host in ("127.0.0.1", "::1")
-
-
-def sign_in(response: Response, con, name, password, address):
-    token = auth.check_login(con, name, password, address)
-    response.set_cookie("ibb_session", token, httponly=True, samesite="strict", max_age=auth.SESSION_SECONDS)
-
-
-@app.get("/api/session")
-def session(request: Request):
-    with db.connect() as con:
-        needs_setup = not con.execute("SELECT 1 FROM users").fetchone()
-    try:
-        user = auth.current_user(request)
-    except HTTPException:
-        user = None
-    return {"user": user, "needs_setup": needs_setup, "local": is_local(request)}
-
-
-@app.post("/api/setup")
-def setup(request: Request, response: Response, body: dict = Body(...)):
-    if not is_local(request):
-        raise HTTPException(403, "Create the first user on the server PC itself, at http://localhost:8088")
-    name, password = str(body.get("name", "")), str(body.get("password", ""))
-    with db.connect() as con:
-        con.execute("BEGIN IMMEDIATE")
-        if con.execute("SELECT 1 FROM users").fetchone():
-            raise HTTPException(409, "Already set up")
-        auth.create_user(con, name, password)
-        sign_in(response, con, name, password, request.client.host)
-    return {"ok": True}
-
-
-@app.post("/api/login")
-def login(request: Request, response: Response, body: dict = Body(...)):
-    with db.connect() as con:
-        sign_in(response, con, str(body.get("name", "")), str(body.get("password", "")),
-                request.client.host if request.client else "?")
-    return {"ok": True}
-
-
-@app.post("/api/logout")
-def logout(request: Request, response: Response):
-    auth.sessions.pop(request.cookies.get("ibb_session", ""), None)
-    response.delete_cookie("ibb_session")
-    return {"ok": True}
-
-
-@app.post("/api/users")
-def add_user(body: dict = Body(...), user: str = User):
-    with db.connect() as con:
-        auth.create_user(con, str(body.get("name", "")), str(body.get("password", "")))
-        db.audit(con, user, "add user", str(body.get("name", "")))
-    return {"ok": True}
 
 
 # ---------- import ----------
