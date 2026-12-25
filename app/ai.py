@@ -28,17 +28,19 @@ NUMBERS = {"total_ht", "total_vat", "stamp_duty", "total_ttc", "quantity", "list
            "unit_price", "line_total", "vat_rate"}
 
 
-def _object(keys, **extra) -> dict:
+def _object(keys, required, **extra) -> dict:
     properties = {k: {"type": "string"} for k in keys} | extra
-    return {"type": "object", "properties": properties, "required": list(properties)}
+    return {"type": "object", "properties": properties, "required": list(required)}
 
 
-SCHEMA = _object(HEADER, items={"type": "array", "items": _object(ITEM)})
+# Only the essential fields are compulsory: writing empty ones wastes minutes on a slow PC.
+SCHEMA = _object(HEADER, ("supplier", "number", "date", "total_ttc", "items"), items={
+    "type": "array", "items": _object(ITEM, ("description", "quantity", "unit_price", "line_total"))})
 
 PROMPT = """You copy data from a supplier quotation into fields. The text may be French, Italian or English.
 Columns are separated by |. The customer is IDEAL BRIQUE: the supplier is the OTHER company.
 Rules:
-- Copy values exactly as printed. Never calculate, translate or guess. Use "" when a value is not there.
+- Copy values exactly as printed. Never calculate, translate or guess. Leave out fields that are not there.
 - items: one entry per priced product line. Do not include totals, section titles or legal text.
 - unit_price is the price of one unit after discount; list_price is before discount. HT means without VAT.
 - date as DD/MM/YYYY. currency as a 3-letter code.
@@ -76,6 +78,9 @@ def chat(text: str) -> dict:
     except urllib.error.HTTPError as error:
         raise ValueError(f"Ollama refused the request ({error.code})") from None
     except OSError as error:
+        if isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError):
+            # Retrying would take just as long and block the other documents.
+            raise ValueError(f"the model needed more than {TIMEOUT // 60} minutes") from None
         raise Unavailable(str(error)) from None
     return json.loads(reply["message"]["content"])
 

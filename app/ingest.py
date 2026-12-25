@@ -134,6 +134,9 @@ def ingest(content: bytes, name: str, user: str) -> dict:
 
 
 # ---------- local AI, for layouts the rules do not know ----------
+reading: dict = {}  # the document the model is working on: {document id: start time}
+
+
 def read_next_with_ai() -> bool:
     """Read one queued document. Returns False when there is nothing to do or Ollama is not ready."""
     with db.connect() as con:
@@ -145,6 +148,8 @@ def read_next_with_ai() -> bool:
     if not (state["running"] and state["installed"]):
         return False
     update = None
+    reading[row["id"]] = f"{datetime.now():%H:%M}"
+    log.warning("AI reading started: %s", row["original_name"])
     try:
         content = (db.data_dir() / "documents" / f"{row['sha256']}{row['ext']}").read_bytes()
         with lock:  # OCR is shared with imports; the slow model call below is not locked
@@ -158,8 +163,14 @@ def read_next_with_ai() -> bool:
     except Exception as error:
         log.exception("AI reading failed for %s", row["original_name"])
         message = f"AI could not read it ({error}). Use Review to type the values."
+    finally:
+        reading.clear()
+    log.warning("AI reading finished: %s", row["original_name"])
     with db.connect() as con:
         con.execute("BEGIN IMMEDIATE")
+        if not con.execute("""SELECT 1 FROM documents WHERE id=? AND ai='pending' AND id NOT IN
+                (SELECT document_id FROM quotations WHERE document_id IS NOT NULL)""", (row["id"],)).fetchone():
+            return True  # stopped, saved or discarded while the model was working
         if update:
             status, notes, draft, pages = update
             _, errors, warnings = rules.check(con, draft)

@@ -122,7 +122,8 @@ def waiting(user: str = User):
     with db.connect() as con:
         rows = con.execute("""SELECT d.id document_id, d.original_name, d.uploaded_at, d.message, d.ai FROM documents d
             LEFT JOIN quotations q ON q.document_id=d.id WHERE q.id IS NULL ORDER BY d.id DESC""").fetchall()
-    return {"inbox": str(ingest.inbox()), "waiting": [dict(r) for r in rows]}
+    waiting = [dict(r) | {"reading_since": ingest.reading.get(r["document_id"])} for r in rows]
+    return {"inbox": str(ingest.inbox()), "waiting": waiting}
 
 
 @app.get("/api/ai")
@@ -138,6 +139,14 @@ def queue_ai(document_id: int, user: str = User):
                               (document_id,)).rowcount
     if not changed:
         raise HTTPException(404, "No unsaved document with that number")
+    return {"ok": True}
+
+
+@app.delete("/api/documents/{document_id}/ai")
+def stop_ai(document_id: int, user: str = User):
+    with db.connect() as con:
+        con.execute("""UPDATE documents SET ai=NULL, message='AI reading stopped: use Review'
+                       WHERE id=? AND ai='pending'""", (document_id,))
     return {"ok": True}
 
 

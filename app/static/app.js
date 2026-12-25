@@ -96,8 +96,13 @@ async function importView() {
         : model.running ? `Ollama is running, but the model is missing. Run: ollama pull ${model.model}`
         : "Local AI is off: start Ollama to read unknown layouts."),
       h("p", { class: "muted" }, `Automatic folder on the server PC: ${data.inbox}`),
-      table(["File", "Why it needs you", ""], data.waiting.map(d => row(d.original_name, d.message,
+      table(["File", "Why it needs you", ""], data.waiting.map(d => row(d.original_name,
+        d.reading_since ? h("span", { class: "warn" }, `AI is reading it now (started ${d.reading_since})`) : d.message,
         h("div", { class: "row" }, h("button", { onclick: run(() => openReview(d.document_id)) }, "Review"),
+          d.ai === "pending" && h("button", { onclick: run(async () => {
+            await api(`/api/documents/${d.document_id}/ai`, { method: "DELETE" });
+            await refresh();
+          }) }, "Stop AI"),
           d.ai !== "pending" && h("button", { onclick: run(async () => {
             await api(`/api/documents/${d.document_id}/ai`, { method: "POST" });
             await refresh();
