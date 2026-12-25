@@ -68,6 +68,8 @@ async def protect(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"  # so an update is seen without clearing the browser
     if not request.url.path.startswith("/api/documents/"):
         response.headers["Content-Security-Policy"] = "default-src 'self'; object-src 'none'; base-uri 'none'"
     return response
